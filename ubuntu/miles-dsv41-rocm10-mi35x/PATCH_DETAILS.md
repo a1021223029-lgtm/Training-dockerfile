@@ -100,7 +100,7 @@
 
 - 应用上游 diff 时排除了 `tests/*`、`test/*`、`docs/*`、`examples/*`，因此没有同步那些测试/文档/示例的配套修改；核心运行源码的修改按上述清单应用。
 - 没有升级或重新安装基础镜像的 torch、ROCm、aiter、MoRI 等软件栈。
-- 没有替换 `libionic` 为 Liz 原流程额外使用的 `libionic.so.1.1.2410`；两套 RDMA provider 均来自基础镜像。
+- 没有替换 `libionic` 为 Liz 原流程额外使用的 `libionic.so.1.1.2410`
 - 没有改训练超参数或自动生成模型、数据和 Ray 配置，也没有新增训练启动封装。
 
 上述清单说明源码和封装的变更范围，不等于模型/多节点训练已完成验证。实际验证范围见 [VALIDATION.md](VALIDATION.md)。
