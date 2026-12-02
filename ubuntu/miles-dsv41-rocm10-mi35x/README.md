@@ -30,7 +30,7 @@ docker build --network host --progress=plain -t dsv41-mori:local \
 
 Python/GPU/RDMA 软件栈沿用基础镜像，不额外升级 torch、ROCm、aiter 或 MoRI。
 
-逐文件修改及封装适配说明见 [PATCH_DETAILS.md](PATCH_DETAILS.md)。
+这里主要是将 Liz 已有功能补丁封装进镜像；verify 中的“23 个文件”指最终校验的运行源码范围，不代表本次新开发了 23 个文件。原有补丁与本次额外适配已分开列在 [PATCH_DETAILS.md](PATCH_DETAILS.md)。
 
 ## 构建期验证
 
