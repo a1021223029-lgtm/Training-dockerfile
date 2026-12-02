@@ -51,7 +51,7 @@ docker run --rm --network host --device /dev/kfd --device /dev/dri \
 
 该脚本只做模块导入并打印信息，不是完整训练或网络验收。
 
-网卡部分请 maintainer 在目标环境完成：
+网卡部分请在目标环境完成：
 
 - 映射 `/dev/infiniband`，设置实际的 `MORI_RDMA_DEVICES` 和 GID。
 - 检查网卡端口为 ACTIVE，并验证跨节点 MORI 权重传输。
