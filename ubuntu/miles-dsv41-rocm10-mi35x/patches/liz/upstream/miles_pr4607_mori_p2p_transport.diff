@@ -1,0 +1,837 @@
+diff --git a/docs/advanced/p2p-weight-transfer.md b/docs/advanced/p2p-weight-transfer.md
+index 42af8345f0e..2e3dee63997 100644
+--- a/docs/advanced/p2p-weight-transfer.md
++++ b/docs/advanced/p2p-weight-transfer.md
+@@ -15,6 +15,8 @@ To enable P2P weight transfer, add the following flag to your training command:
+ 
+ The rollout engines publish their weight addresses for the writes with `--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine`, and the writes go over Mooncake. To write over NIXL instead, add `--p2p-transport nixl` and start the rollout engines with `--sglang-remote-instance-weight-loader-start-seed-via-nixl`. `SGLANG_REMOTE_INSTANCE_NIXL_BACKEND` picks the NIXL plugin on both sides (default `UCX`).
+ 
++On AMD GPUs the writes can go over [MoRI-IO](https://github.com/ROCm/mori) instead: add `--p2p-transport mori` and start the rollout engines with `--sglang-remote-instance-weight-loader-start-seed-via-mori`. The `mori` package ships with SGLang's ROCm images and is not a miles dependency. By default, MoRI stages weights in GPU transfer buffers that it writes through each GPU's own NIC; this needs a trainer without `expandable_segments`. `--p2p-mori-transfer-buffer cpu` keeps them in host memory, which needs transparent huge pages on hosts with AMD AI NICs. `MORI_IO_*` environment variables override MoRI's RDMA settings.
++
+ ## How It Works
+ 
+ The default weight transfer mode in miles is `broadcast`: after training, updated weights are broadcast via NCCL to all rollout engine ranks. This works but does not fully utilize the available bandwidth, as redundant copies of the same weights are transferred to multiple ranks.
+@@ -51,9 +53,9 @@ Both broadcast and P2P modes share the same bucketed weight-update pipeline in `
+ |---|---|---|
+ | **Rollout engine rank assignment** | `protocols/utils/rollout_engine_rank_assignment.py` | Decides which rollout engine ranks each training rank sends weights to, for the rollout engines the rollout manager passes in (`engine_gpu_counts`). Senders are the training ranks that hold the same weights: those of one PP stage, or all ranks when PP is gathered (Megatron Bridge). Every (rollout engine, rollout engine rank) gets exactly one sender. First every sender gets one, so all of them send in parallel; the rest go to a sender that already sends the same rollout engine rank, so it prepares those weights once and sends them to several rollout engines. |
+ | **Model replica** | `protocols/utils/model_replica.py` | An sglang model of the target rank's layout, built on `meta` with no parameter storage and brought, one module at a time on the GPU, to the state the engine loads updates into: its startup postprocess, then the restore every update session begins with. Its `weight_loader` functions re-shard all-gathered HF weights into the exact bytes the target rank expects, loaded into a transfer buffer. `ModelReplicas` keeps one replica per shard layout (the rank's parallelism and the sglang arguments that change its bytes and may differ between server groups, such as quantization and MoE and GEMM backends) for the whole trainer process, so a reconnect rebuilds only the connections to the new engines. Rollout engines whose expert placement a replica cannot reproduce (redundant experts, a non-trivial `init_expert_location`, EPLB, elastic EP, DWDP, KTransformers) are rejected at connect. |
+-| **Transfer buffers** | `protocols/utils/transfer_buffers.py` | Two pinned host buffers per sender, sized to the larger of `--update-weight-buffer-size` and the largest complete parameter group, including alignment. Parameters sharing HF inputs stay in one group. Buffers are registered once per trainer process and reused only after every write reading them has returned; a write that failed or is still running after `--p2p-transfer-timeout` fails the update there. |
++| **Transfer buffers** | `protocols/utils/transfer_buffers.py` | Two pinned host buffers per sender (GPU buffers with MoRI, unless `--p2p-mori-transfer-buffer cpu`), sized to the larger of `--update-weight-buffer-size` and the largest complete parameter group, including alignment. Parameters sharing HF inputs stay in one group. Buffers are registered once per trainer process and reused only after every write reading them has returned; a write that failed or is still running after `--p2p-transfer-timeout` fails the update there. |
+ | **Speculative draft** | `p2p.py`, `protocols/utils/model_replica.py` | With MTP training and same-model EAGLE, senders update both `target` and `draft` roles. Each runner receives every weight its own loader loads, as in the engine's own weight updates; a weight both loaders load into storage the draft shares with the target is written twice with the same bytes. Draft replicas use the engine's speculative MoE settings. Multi-layer EAGLE, separate draft checkpoints and a draft MoE runner or a2a backend other than the target's are rejected at connect, since sglang reloads a draft under the target's MoE backends. |
+-| **Transports** | `protocols/transports/mooncake.py`, `protocols/transports/nixl.py` | Write from the registered transfer buffers into the GPU addresses each rollout engine runner published, over Mooncake or NIXL (`--p2p-transport`). An engine that published for the other transport is rejected at connect. A NIXL write that is not done after `--p2p-transfer-timeout` fails, so a lost engine does not hold its write thread. |
++| **Transports** | `protocols/transports/mooncake.py`, `protocols/transports/nixl.py`, `protocols/transports/mori.py` | Write from the registered transfer buffers into the GPU addresses each rollout engine runner published, over Mooncake, NIXL or MoRI-IO (`--p2p-transport`). An engine that published for another transport is rejected at connect. A NIXL or MoRI write that is not done after `--p2p-transfer-timeout` fails, so a lost engine does not hold its write thread. |
+ | **Pipelined transfer** | `p2p.py`, `protocols/transports/p2p_transport.py` | While the writes reading one transfer buffer are in flight, the sender loads the next group of parameters into the other. Each rollout engine has its own write thread, so a stuck engine delays only its own writes. The end of the update waits for the remaining writes and fails it if any failed or is still running after `--p2p-transfer-timeout`. |
+ 
+ The model replica runs the rollout engine's own sglang code in the trainer process: its model construction, startup postprocess and weight loaders. The trainer and the rollout engines therefore run the same sglang build, and their GPUs share an architecture: postprocess chooses kernels and layouts by architecture (TRT-LLM MoE layouts and UE8M0 scales on Blackwell, for example), so a replica on a Hopper trainer would lay out bytes for Hopper while Blackwell engines expect their own.
+diff --git a/examples/infra_features/p2p_weight_transfer/run.py b/examples/infra_features/p2p_weight_transfer/run.py
+index 4b6fa6487f1..def7e628d76 100644
+--- a/examples/infra_features/p2p_weight_transfer/run.py
++++ b/examples/infra_features/p2p_weight_transfer/run.py
+@@ -979,9 +979,11 @@ def cmd_run(
+     # P2P-specific SGLang args
+     if mode == "p2p":
+         args.append(
+-            "--sglang-remote-instance-weight-loader-start-seed-via-nixl"
+-            if p2p_transport == "nixl"
+-            else "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine"
++            {
++                "mooncake": "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine",
++                "nixl": "--sglang-remote-instance-weight-loader-start-seed-via-nixl",
++                "mori": "--sglang-remote-instance-weight-loader-start-seed-via-mori",
++            }[p2p_transport]
+         )
+ 
+     # Skip validation / model loader
+@@ -1032,8 +1034,8 @@ def cmd_run(
+         args.append("--check-weight-update-equal")
+ 
+     args.extend(["--update-weight-transfer-mode", mode])
+-    if mode == "p2p" and p2p_transport == "nixl":
+-        args.extend(["--p2p-transport", "nixl"])
++    if mode == "p2p" and p2p_transport != "mooncake":
++        args.extend(["--p2p-transport", p2p_transport])
+ 
+     # --- Submit Ray job (head node only, or single-node) ---
+     if is_single_node or node_rank == 0:
+@@ -1127,7 +1129,7 @@ def main():
+         parser.add_argument(
+             "--p2p-transport",
+             default="mooncake",
+-            choices=["mooncake", "nixl"],
++            choices=["mooncake", "nixl", "mori"],
+             help="P2P transport (default: mooncake)",
+         )
+         parsed = parser.parse_args(sys.argv[2:])
+diff --git a/miles/backends/training_utils/weight_update/checksum_utils.py b/miles/backends/training_utils/weight_update/checksum_utils.py
+index 82d4df7bc28..4e044619681 100644
+--- a/miles/backends/training_utils/weight_update/checksum_utils.py
++++ b/miles/backends/training_utils/weight_update/checksum_utils.py
+@@ -4,6 +4,8 @@
+ 
+ import torch
+ 
++from miles.platforms import current_platform
++
+ 
+ def hash_tensor_sha256(tensor: torch.Tensor) -> str:
+     """Real (cryptographic) hash: a mismatch here has to mean a bug."""
+@@ -15,7 +17,8 @@ def compute_send_checksums(parameters: Mapping[str, torch.Tensor], names: Sequen
+     checksums = {}
+     for name in names:
+         tensor = parameters[name]
+-        assert tensor.device.type == "cpu", "Expected registered CPU send buffers"
++        on_host_or_gpu = tensor.device.type in ("cpu", current_platform.device_type)
++        assert on_host_or_gpu, "Expected registered host or GPU send buffers"
+         checksums[name] = hash_tensor_sha256(tensor)
+     return checksums
+ 
+diff --git a/miles/backends/training_utils/weight_update/protocols/p2p.py b/miles/backends/training_utils/weight_update/protocols/p2p.py
+index 1026c01078b..b3ca1de50cb 100644
+--- a/miles/backends/training_utils/weight_update/protocols/p2p.py
++++ b/miles/backends/training_utils/weight_update/protocols/p2p.py
+@@ -14,6 +14,7 @@
+ from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
+ from miles.backends.training_utils.weight_update.protocols.p2p_rollout_cell_updater import _P2PRolloutCellUpdater
+ from miles.backends.training_utils.weight_update.protocols.transports.mooncake import MooncakeTransport
++from miles.backends.training_utils.weight_update.protocols.transports.mori import MoriTransport
+ from miles.backends.training_utils.weight_update.protocols.transports.nixl import NixlTransport
+ from miles.backends.training_utils.weight_update.protocols.transports.p2p_transport import P2PTransport
+ from miles.backends.training_utils.weight_update.protocols.transports.remote_shard import RemoteShard
+@@ -58,11 +59,19 @@ def loads_hf_tensor(self, hf_name: str) -> bool:
+         return hf_name in self.model_replicas.hf_name_mapping.param_names_by_hf_name
+ 
+ 
++def _create_native_transport(args: Namespace) -> MooncakeTransport | NixlTransport | MoriTransport:
++    if args.p2p_transport == NixlTransport.name:
++        return NixlTransport(write_timeout=args.p2p_transfer_timeout)
++    if args.p2p_transport == MoriTransport.name:
++        return MoriTransport(write_timeout=args.p2p_transfer_timeout, transfer_buffer=args.p2p_mori_transfer_buffer)
++    return MooncakeTransport()
++
++
+ # ============================== transfer protocol ==============================
+ 
+ 
+ class UpdateWeightP2P(WeightTransferProtocol):
+-    """Write target and supported MTP draft weights to published GPU addresses over Mooncake or NIXL."""
++    """Write target and supported MTP draft weights to published GPU addresses over Mooncake, NIXL or MoRI."""
+ 
+     def __init__(self, args: Namespace) -> None:
+         super().__init__(args)
+@@ -212,11 +221,7 @@ def connect(
+                 self.is_sender = False
+                 return
+             if self._transport is None:
+-                self._transport = P2PTransport(
+-                    NixlTransport(write_timeout=self.args.p2p_transfer_timeout)
+-                    if self.args.p2p_transport == NixlTransport.name
+-                    else MooncakeTransport()
+-                )
++                self._transport = P2PTransport(_create_native_transport(self.args))
+             remote_shards_by_runner_role = self._transport.connect(
+                 self.cell_updaters_of_cell_id, engine_cell_ids, assignments, runner_roles
+             )
+diff --git a/miles/backends/training_utils/weight_update/protocols/transports/mori.py b/miles/backends/training_utils/weight_update/protocols/transports/mori.py
+new file mode 100644
+index 00000000000..7a9fba8f5d6
+--- /dev/null
++++ b/miles/backends/training_utils/weight_update/protocols/transports/mori.py
+@@ -0,0 +1,180 @@
++import base64
++import bisect
++import os
++import time
++import uuid
++from typing import Any, NamedTuple
++
++import ray
++import torch
++
++from miles.backends.training_utils.weight_update.protocols.transports.remote_shard import RemoteShard
++from miles.platforms import current_platform
++
++# polled: TransferStatus.WaitFor sleeps to its timeout on some MoRI backends (ROCm/mori#873)
++_POLL_SECONDS = 0.0005
++# one QP fills an AMD AI NIC's send queue under load; unchunked, a large transfer gets about half the line rate;
++# nothing pops the inbound status a notification leaves. MORI_IO_* variables override these.
++_RDMA_BACKEND_CONFIG = dict(qp_per_transfer=4, enable_notification=False, enable_transfer_chunking=True)
++
++
++class _Region(NamedTuple):
++    """Registered memory [start, start + nbytes) and the MoRI MemoryDesc that names it."""
++
++    start: int
++    nbytes: int
++    memory_desc: Any
++
++
++def _find(regions: list[_Region], address: int, nbytes: int) -> _Region | None:
++    """The region of `regions`, sorted by start, that holds [address, address + nbytes)."""
++    index = bisect.bisect_right(regions, address, key=lambda region: region.start) - 1
++    if index >= 0 and address + nbytes <= regions[index].start + regions[index].nbytes:
++        return regions[index]
++    return None
++
++
++class MoriTransport:
++    """The MoRI-IO `NativeTransport` of `P2PTransport`: one MoRI `IOEngine` with the RDMA backend per trainer process.
++
++    Each runner of a rollout engine rank publishes its own MoRI engine and a MemoryDesc per registered block of its
++    weights (sglang `--remote-instance-weight-loader-start-seed-via-mori`). A write is one MoRI batch write per shard,
++    with one entry per (transfer buffer, remote block) pair, failed if it does not finish within `write_timeout`.
++    """
++
++    name = "mori"
++    transfer_buffer_device = torch.device("cpu")
++
++    def __init__(self, write_timeout: float, transfer_buffer: str) -> None:
++        """`transfer_buffer` is --p2p-mori-transfer-buffer (gpu or cpu)."""
++        if transfer_buffer == "gpu":
++            _assert_no_expandable_segments()
++            self.transfer_buffer_device = current_platform.current_device()
++        self._engine = _create_io_engine()
++        self._write_timeout = write_timeout
++        self._peers: dict[str, tuple[Any, list[_Region]]] = {}
++        # replaced, never mutated: write threads read it without a lock
++        self._local_regions: list[_Region] = []
++        # the statuses of writes that failed, kept for good: MoRI may still read their source, and completes a status
++        # through a raw pointer
++        self._failed_writes: list[list[Any]] = []
++
++    def connect_peer(self, transfer_engine_info: dict) -> str:
++        from mori.io import EngineDesc, MemoryDesc
++
++        engine_desc = EngineDesc.unpack(base64.b64decode(transfer_engine_info["engine_desc"]))
++        blocks = sorted(
++            (
++                _Region(int(address), int(nbytes), MemoryDesc.unpack(base64.b64decode(memory_desc)))
++                for address, nbytes, memory_desc in transfer_engine_info["memory_blocks"]
++            ),
++            key=lambda region: region.start,
++        )
++        if engine_desc.key not in self._peers:
++            self._engine.register_remote_engine(engine_desc)
++        self._peers[engine_desc.key] = (engine_desc, blocks)
++        return engine_desc.key
++
++    def remove_peers(self) -> None:
++        for engine_desc, _ in self._peers.values():
++            self._engine.deregister_remote_engine(engine_desc)
++        self._peers = {}
++
++    def register_tensor(self, tensor: torch.Tensor) -> _Region:
++        from mori.io import MemoryLocationType
++
++        on_cpu = tensor.device.type == "cpu"
++        memory_desc = self._engine.register_memory(
++            tensor.data_ptr(),
++            tensor.nbytes,
++            -1 if on_cpu else tensor.device.index,
++            MemoryLocationType.CPU if on_cpu else MemoryLocationType.GPU,
++        )
++        region = _Region(tensor.data_ptr(), tensor.nbytes, memory_desc)
++        self._local_regions = sorted([*self._local_regions, region], key=lambda region: region.start)
++        return region
++
++    def unregister_tensor(self, region: _Region) -> None:
++        if self._failed_writes:
++            raise RuntimeError(
++                f"Cannot release registered memory after a {self.name} write with unknown native completion"
++            )
++        self._engine.deregister_memory(region.memory_desc)
++        self._local_regions = [kept for kept in self._local_regions if kept is not region]
++
++    def write_shard(self, remote_shard: RemoteShard, tensors_by_name: dict[str, torch.Tensor]) -> None:
++        peer = remote_shard.transport_peer
++        _, blocks = self._peers[peer]
++        local_regions = self._local_regions
++        # one batch entry per (local region, remote block): local offsets, remote offsets, sizes
++        entries: dict[tuple[int, int], tuple[_Region, _Region, list[int], list[int], list[int]]] = {}
++        for name, tensor in tensors_by_name.items():
++            source, nbytes = tensor.data_ptr(), tensor.nbytes
++            target = remote_shard.weight_locations_by_name[name].address
++            if nbytes == 0:
++                continue
++            if (local := _find(local_regions, source, nbytes)) is None:
++                raise RuntimeError(f"{name} ({nbytes} bytes at {source:#x}) is not in memory registered with MoRI")
++            if (remote := _find(blocks, target, nbytes)) is None:
++                raise RuntimeError(
++                    f"{name} ({nbytes} bytes at {target:#x}) is not in any weight block MoRI engine {peer} registered"
++                )
++            entry = entries.setdefault((local.start, remote.start), (local, remote, [], [], []))
++            entry[2].append(source - local.start)
++            entry[3].append(target - remote.start)
++            entry[4].append(nbytes)
++        if not entries:
++            return
++        if self.transfer_buffer_device.type != "cpu":
++            # the loads into a GPU buffer are kernels the loading thread queued; the NIC must not read before they ran
++            torch.accelerator.synchronize(self.transfer_buffer_device)
++
++        locals_, remotes, local_offsets, remote_offsets, sizes = zip(*entries.values(), strict=True)
++        statuses: list[Any] = []
++        try:
++            statuses = self._engine.batch_write(
++                [local.memory_desc for local in locals_],
++                list(local_offsets),
++                [remote.memory_desc for remote in remotes],
++                list(remote_offsets),
++                list(sizes),
++                [self._engine.allocate_transfer_uid() for _ in entries],
++            )
++            deadline = time.monotonic() + self._write_timeout
++            while any(status.InProgress() for status in statuses) and time.monotonic() < deadline:
++                time.sleep(_POLL_SECONDS)
++        finally:
++            succeeded = bool(statuses) and all(status.Succeeded() for status in statuses)
++            if not succeeded:
++                self._failed_writes.append(statuses)
++        if not succeeded:
++            running = sum(status.InProgress() for status in statuses)
++            reason = (
++                f"{running} of {len(statuses)} batch entries still running after {self._write_timeout}s"
++                if running
++                else f"errors {sorted({status.Message() for status in statuses if status.Failed()})}"
++            )
++            raise RuntimeError(f"the MoRI WRITE of {len(tensors_by_name)} weights to {peer} failed: {reason}")
++
++
++def _assert_no_expandable_segments() -> None:
++    alloc_conf = ",".join(
++        os.environ.get(name, "")
++        for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
++    )
++    if "expandable_segments:true" in alloc_conf.replace(" ", "").lower():
++        raise ValueError(
++            f"MoRI cannot register expandable-segment GPU memory ({alloc_conf.strip(',')}): turn expandable_segments "
++            "off for the trainer, or keep the MoRI transfer buffers in host memory (--p2p-mori-transfer-buffer cpu)"
++        )
++
++
++def _create_io_engine() -> Any:
++    # not in miles' requirements: the ROCm images ship it with sglang
++    from mori.io import BackendType, IOEngine, IOEngineConfig, RdmaBackendConfig
++
++    engine = IOEngine(
++        f"miles-p2p-{uuid.uuid4()}", IOEngineConfig(host=ray._private.services.get_node_ip_address(), port=0)
++    )
++    engine.create_backend(BackendType.RDMA, RdmaBackendConfig(**_RDMA_BACKEND_CONFIG))
++    return engine
+diff --git a/miles/utils/args/configs/rollout.py b/miles/utils/args/configs/rollout.py
+index d5e45b9a320..7c50b7abe71 100644
+--- a/miles/utils/args/configs/rollout.py
++++ b/miles/utils/args/configs/rollout.py
+@@ -336,14 +336,27 @@ class RolloutRelatedConfig(BaseConfig):
+         str,
+         Arg(
+             type_parser=None,
+-            choices=["mooncake", "nixl"],
++            choices=["mooncake", "nixl", "mori"],
+             help=(
+                 "What a P2P weight update writes over. The rollout engines must publish their weights for it: "
+                 "--sglang-remote-instance-weight-loader-start-seed-via-transfer-engine for mooncake, "
+-                "--sglang-remote-instance-weight-loader-start-seed-via-nixl for nixl."
++                "--sglang-remote-instance-weight-loader-start-seed-via-nixl for nixl, "
++                "--sglang-remote-instance-weight-loader-start-seed-via-mori for mori (MoRI-IO RDMA, AMD GPUs)."
+             ),
+         ),
+     ] = "mooncake"
++    p2p_mori_transfer_buffer: A[
++        str | None,
++        Arg(
++            type_parser=None,
++            choices=["gpu", "cpu"],
++            help=(
++                "Where --p2p-transport mori stages weights before the RDMA write. gpu (the default with mori): "
++                "each trainer GPU's memory, written through that GPU's own NIC; the trainer must not use "
++                "expandable_segments. cpu: page-locked host memory, which MoRI spreads over the node's NICs."
++            ),
++        ),
++    ] = None
+ 
+ 
+ class RolloutRelatedRolloutOnlyConfig(BaseConfig):
+diff --git a/miles/utils/arguments.py b/miles/utils/arguments.py
+index b5fea8bcc6f..78fec277ef8 100644
+--- a/miles/utils/arguments.py
++++ b/miles/utils/arguments.py
+@@ -1291,6 +1291,12 @@ def miles_validate_args(args):
+         )
+         assert args.prefill_num_servers is None, "P2P weight transfer mode has not been tested when PD is enabled."
+         assert args.lora_rank <= 0, "LoRA weight sync is not supported for p2p (RDMA) weight transfer."
++    if args.update_weight_transfer_mode == "p2p" and args.p2p_transport == "mori":
++        args.p2p_mori_transfer_buffer = args.p2p_mori_transfer_buffer or "gpu"
++    else:
++        assert (
++            args.p2p_mori_transfer_buffer is None
++        ), "--p2p-mori-transfer-buffer applies only with --update-weight-transfer-mode p2p --p2p-transport mori"
+ 
+     if args.update_weight_transfer_mode == "disk-delta":
+         assert not args.colocate, (
+diff --git a/tests/fast/backends/training_utils/weight_update/protocols/conftest.py b/tests/fast/backends/training_utils/weight_update/protocols/conftest.py
+index 004884728cb..1fdb57d526e 100644
+--- a/tests/fast/backends/training_utils/weight_update/protocols/conftest.py
++++ b/tests/fast/backends/training_utils/weight_update/protocols/conftest.py
+@@ -6,6 +6,7 @@
+ import importlib
+ import sys
+ import threading
++import weakref
+ from argparse import Namespace
+ from collections import defaultdict
+ from collections.abc import Callable, Iterator
+@@ -255,6 +256,107 @@ def release_xfer_handle(self, transfer: tuple) -> None:
+         pass
+ 
+ 
++class _FakeMoriStatus:
++    def __init__(self, state: str, message: str = "") -> None:
++        self.state = state
++        self.message = message
++
++    def InProgress(self) -> bool:  # noqa: N802 - MoRI's TransferStatus API
++        return self.state == "PROC"
++
++    def Succeeded(self) -> bool:  # noqa: N802
++        return self.state == "DONE"
++
++    def Failed(self) -> bool:  # noqa: N802
++        return self.state == "ERR"
++
++    def Message(self) -> str:  # noqa: N802
++        return self.message
++
++
++class _FakeMoriEngine:
++    """Transfers like a MoRI IOEngine through the fake transfer engine, so a MoRI write lands where a Mooncake one
++    would: the remote engine's key is the session the fake rollout engine publishes, and a memory desc names the
++    engine, address and size it was registered with."""
++
++    def __init__(self, transfer_engine: _FakeTransferEngine) -> None:
++        self._transfer_engine = transfer_engine
++        self.remote_engines: list[str] = []
++        self.batch_writes: list[tuple[str, int]] = []
++        self.stuck_remote_engines: set[str] = set()
++        # weak, as MoRI's completion handler holds a status by raw pointer
++        self.stuck_statuses: list[weakref.ref[_FakeMoriStatus]] = []
++        self._next_uid = 0
++
++    def register_memory(self, address: int, size: int, device: int, location: str) -> SimpleNamespace:
++        self._transfer_engine.register_memory(address, size)
++        return SimpleNamespace(engine_key="local", data=address, size=size, device=device, location=location)
++
++    def deregister_memory(self, memory_desc: SimpleNamespace) -> None:
++        self._transfer_engine.unregister_memory(memory_desc.data)
++
++    def register_remote_engine(self, engine_desc: SimpleNamespace) -> None:
++        assert engine_desc.key not in self.remote_engines, f"{engine_desc.key} registered twice"
++        self.remote_engines.append(engine_desc.key)
++
++    def deregister_remote_engine(self, engine_desc: SimpleNamespace) -> None:
++        self.remote_engines.remove(engine_desc.key)
++
++    def allocate_transfer_uid(self) -> int:
++        self._next_uid += 1
++        return self._next_uid
++
++    def batch_write(
++        self,
++        local_descs: list,
++        local_offsets: list[list[int]],
++        remote_descs: list,
++        remote_offsets: list[list[int]],
++        sizes: list[list[int]],
++        uids: list[int],
++    ) -> list[_FakeMoriStatus]:
++        assert len(set(uids)) == len(uids) == len(local_descs) == len(remote_descs)
++        (remote_key,) = {remote_desc.engine_key for remote_desc in remote_descs}
++        assert remote_key in self.remote_engines, f"write to unregistered remote engine {remote_key}"
++        source_ptrs, target_ptrs, lengths = [], [], []
++        for local_desc, local_offs, remote_desc, remote_offs, lens in zip(
++            local_descs, local_offsets, remote_descs, remote_offsets, sizes, strict=True
++        ):
++            for local_off, remote_off, length in zip(local_offs, remote_offs, lens, strict=True):
++                # MoRI checks every range against the desc it names
++                assert 0 <= local_off and local_off + length <= local_desc.size
++                assert 0 <= remote_off and remote_off + length <= remote_desc.size
++                source_ptrs.append(local_desc.data + local_off)
++                target_ptrs.append(remote_desc.data + remote_off)
++                lengths.append(length)
++        self.batch_writes.append((remote_key, len(local_descs)))
++        if remote_key in self.stuck_remote_engines:
++            statuses = [_FakeMoriStatus("PROC") for _ in uids]
++            self.stuck_statuses += [weakref.ref(status) for status in statuses]
++            return statuses
++        ret = self._transfer_engine.batch_transfer_sync_write(remote_key, source_ptrs, target_ptrs, lengths)
++        return [_FakeMoriStatus("DONE") if ret == 0 else _FakeMoriStatus("ERR", "ERR_RDMA_OP") for _ in uids]
++
++
++def _fake_mori_io_module() -> ModuleType:
++    def unpack_engine_desc(blob: bytes) -> SimpleNamespace:
++        return SimpleNamespace(key=blob.decode())
++
++    def unpack_memory_desc(blob: bytes) -> SimpleNamespace:
++        engine_key, address, size = blob.decode().rsplit("|", 2)
++        return SimpleNamespace(engine_key=engine_key, data=int(address), size=int(size))
++
++    module = ModuleType("mori.io")
++    module.EngineDesc = SimpleNamespace(unpack=unpack_engine_desc)
++    module.MemoryDesc = SimpleNamespace(unpack=unpack_memory_desc)
++    module.MemoryLocationType = SimpleNamespace(CPU="CPU", GPU="GPU")
++    return module
++
++
++def _pack_fake_mori_memory_desc(engine_key: str, address: int, size: int) -> str:
++    return base64.b64encode(f"{engine_key}|{address}|{size}".encode()).decode("ascii")
++
++
+ class _FakeRolloutApi:
+     def __init__(
+         self,
+@@ -305,6 +407,19 @@ async def get_remote_instance_transfer_engine_info(self, rank: int, role: str) -
+             name: (self.published_address(rank, name, role), self.published_weight_numel, 4)
+             for name in _PUBLISHED_PARAM_NAMES_BY_RUNNER_ROLE[role]
+         }
++        if self.transport == "mori":
++            engine_key = self.session_id(rank, role)
++            return {
++                "transport": "mori",
++                "engine_desc": base64.b64encode(engine_key.encode()).decode("ascii"),
++                # one registered block per weight, as sglang registers each weight's allocation
++                "memory_blocks": [
++                    [address, nbytes, _pack_fake_mori_memory_desc(engine_key, address, nbytes)]
++                    for address, numel, element_size in weights.values()
++                    for nbytes in [numel * element_size]
++                ],
++                "weights_info_dict": weights,
++            }
+         if self.transport == "nixl":
+             return {
+                 "transport": "nixl",
+@@ -383,6 +498,7 @@ def __init__(self, p2p_protocol: ModuleType, monkeypatch: pytest.MonkeyPatch, p2
+         self.log: list[tuple] = []
+         self.transfer_engine = _FakeTransferEngine(self.log)
+         self.nixl_agent = _FakeNixlAgent(self.transfer_engine)
++        self.mori_engine = _FakeMoriEngine(self.transfer_engine)
+         self.transfer_engines_created = 0
+         self.replicas_created: list[_FakeModelReplica] = []
+         self._loaded_events: dict[int, threading.Event] = {}
+@@ -398,6 +514,12 @@ def __init__(self, p2p_protocol: ModuleType, monkeypatch: pytest.MonkeyPatch, p2
+         monkeypatch.setattr(
+             sys.modules[p2p_protocol.NixlTransport.__module__], "_create_nixl_agent", self._create_nixl_agent
+         )
++        monkeypatch.setattr(
++            sys.modules[p2p_protocol.MoriTransport.__module__], "_create_io_engine", self._create_mori_engine
++        )
++        # MoriTransport imports mori.io when it runs, after the import-time stubs are gone
++        monkeypatch.setitem(sys.modules, "mori", sys.modules.get("mori") or ModuleType("mori"))
++        monkeypatch.setitem(sys.modules, "mori.io", _fake_mori_io_module())
+         monkeypatch.setattr(p2p_protocol, "assign_rollout_engine_ranks", self._assign_rollout_engine_ranks)
+         monkeypatch.setattr(p2p_protocol, "get_gloo_group", lambda: None)
+         monkeypatch.setattr(p2p_protocol, "dist", SimpleNamespace(get_rank=lambda group=None: 0))
+@@ -431,6 +553,8 @@ def make_protocol(
+             check_weight_transfer_checksum=check_weight_transfer_checksum,
+             sglang=SglangConfig(models=[], base_args={"pp_size": 1}),
+             p2p_transport=self.p2p_transport,
++            # CPU CI: MoRI's default GPU transfer buffers need a GPU
++            p2p_mori_transfer_buffer="cpu" if self.p2p_transport == "mori" else None,
+         )
+         protocol = self._p2p_protocol.UpdateWeightP2P(args)
+         self._protocols.append(protocol)
+@@ -492,6 +616,10 @@ def _create_nixl_agent(self) -> _FakeNixlAgent:
+         self.transfer_engines_created += 1
+         return self.nixl_agent
+ 
++    def _create_mori_engine(self) -> _FakeMoriEngine:
++        self.transfer_engines_created += 1
++        return self.mori_engine
++
+     def _build_model_replica(
+         self, config: Any, model_path: str, *, transfer_buffer_device: torch.device
+     ) -> _FakeModelReplica:
+@@ -588,7 +716,7 @@ def model_replica_module(p2p_protocol: ModuleType) -> ModuleType:
+     return sys.modules[p2p_protocol.query_rollout_engine_rank_configs.__module__]
+ 
+ 
+-@pytest.fixture(params=["mooncake", "nixl"])
++@pytest.fixture(params=["mooncake", "nixl", "mori"])
+ def p2p_transport(request: pytest.FixtureRequest) -> str:
+     return request.param
+ 
+diff --git a/tests/fast/backends/training_utils/weight_update/protocols/test_mori.py b/tests/fast/backends/training_utils/weight_update/protocols/test_mori.py
+new file mode 100644
+index 00000000000..893305b592e
+--- /dev/null
++++ b/tests/fast/backends/training_utils/weight_update/protocols/test_mori.py
+@@ -0,0 +1,203 @@
++import base64
++import gc
++import sys
++from types import ModuleType
++from typing import Any
++
++import pytest
++import torch
++
++from miles.backends.training_utils.weight_update.protocols.transports.remote_shard import (
++    RemoteShard,
++    RemoteWeightLocation,
++)
++from miles.backends.training_utils.weight_update.protocols.utils.rollout_engine_rank_assignment import (
++    assign_rollout_engine_ranks_for_data_replica,
++)
++
++_ENGINE_KEY = "sglang-weights-tp0"
++_BLOCK_ADDRESS = 0x10000
++
++
++@pytest.fixture
++def p2p_transport() -> str:
++    return "mori"
++
++
++def _block(address: int, nbytes: int) -> list:
++    packed = base64.b64encode(f"{_ENGINE_KEY}|{address}|{nbytes}".encode()).decode("ascii")
++    return [address, nbytes, packed]
++
++
++def _info(blocks: list[list]) -> dict:
++    return {
++        "transport": "mori",
++        "engine_desc": base64.b64encode(_ENGINE_KEY.encode()).decode("ascii"),
++        "memory_blocks": blocks,
++        "weights_info_dict": {},
++    }
++
++
++def _shard(locations: dict[str, int], numel: int = 4) -> RemoteShard:
++    return RemoteShard(
++        cell_id="cell-a",
++        rollout_engine_ind=0,
++        rollout_engine_rank=0,
++        runner_role="target",
++        transport_peer=_ENGINE_KEY,
++        weight_locations_by_name={
++            name: RemoteWeightLocation(address=address, numel=numel, element_size=4)
++            for name, address in locations.items()
++        },
++    )
++
++
++@pytest.fixture
++def mori(p2p_sender: Any, p2p_protocol: ModuleType) -> Any:
++    return p2p_protocol.MoriTransport(write_timeout=5, transfer_buffer="cpu")
++
++
++@pytest.fixture
++def platform(p2p_protocol: ModuleType) -> Any:
++    return sys.modules[p2p_protocol.MoriTransport.__module__].current_platform
++
++
++def test_weights_in_one_published_block_go_in_one_batch_entry(p2p_sender: Any, mori: Any) -> None:
++    """sglang registers the allocator blocks holding the weights, merged where contiguous: weights sharing a block
++    share its MemoryDesc, so they are one batch entry of several (offset, size) pairs, not one entry each."""
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 64)]))
++    buffer = torch.arange(8, dtype=torch.float32)
++    mori.register_tensor(buffer)
++
++    mori.write_shard(_shard({"a": _BLOCK_ADDRESS + 32, "b": _BLOCK_ADDRESS}), {"a": buffer[0:4], "b": buffer[4:8]})
++
++    assert p2p_sender.mori_engine.batch_writes == [(_ENGINE_KEY, 1)]
++    assert p2p_sender.transfer_engine.payload_of(_ENGINE_KEY) == {
++        _BLOCK_ADDRESS + 32: [0.0, 1.0, 2.0, 3.0],
++        _BLOCK_ADDRESS: [4.0, 5.0, 6.0, 7.0],
++    }
++
++
++def test_weights_in_different_blocks_go_in_one_entry_per_block(p2p_sender: Any, mori: Any) -> None:
++    """A MemoryDesc names one registered block, so a batch entry can only address bytes inside it."""
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 16), _block(_BLOCK_ADDRESS + 4096, 16)]))
++    buffer = torch.arange(8, dtype=torch.float32)
++    mori.register_tensor(buffer)
++
++    mori.write_shard(_shard({"a": _BLOCK_ADDRESS, "b": _BLOCK_ADDRESS + 4096}), {"a": buffer[0:4], "b": buffer[4:8]})
++
++    assert p2p_sender.mori_engine.batch_writes == [(_ENGINE_KEY, 2)]
++
++
++def test_a_weight_outside_every_published_block_fails_before_anything_is_written(p2p_sender: Any, mori: Any) -> None:
++    """A weight sglang did not register (a view into another allocation, say) has no MemoryDesc to address it by."""
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 16)]))
++    buffer = torch.arange(8, dtype=torch.float32)
++    mori.register_tensor(buffer)
++
++    with pytest.raises(RuntimeError, match=r"b \(16 bytes at 0x10008\) is not in any weight block"):
++        mori.write_shard(_shard({"a": _BLOCK_ADDRESS, "b": _BLOCK_ADDRESS + 8}), {"a": buffer[0:4], "b": buffer[4:8]})
++    assert p2p_sender.mori_engine.batch_writes == []
++
++
++def test_a_source_outside_registered_memory_fails_before_anything_is_written(p2p_sender: Any, mori: Any) -> None:
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 16)]))
++
++    with pytest.raises(RuntimeError, match="is not in memory registered with MoRI"):
++        mori.write_shard(_shard({"a": _BLOCK_ADDRESS}), {"a": torch.zeros(4)})
++    assert p2p_sender.mori_engine.batch_writes == []
++
++
++def test_a_host_transfer_buffer_registers_as_cpu_memory(p2p_protocol: ModuleType, mori: Any) -> None:
++    """MoRI needs the location to pick ibv_reg_mr over dma-buf registration."""
++    region = mori.register_tensor(torch.zeros(4))
++
++    assert p2p_protocol.MoriTransport.transfer_buffer_device == torch.device("cpu")
++    assert (region.memory_desc.location, region.memory_desc.device) == ("CPU", -1)
++
++
++def test_a_transfer_still_running_after_the_timeout_fails_its_write(
++    p2p_sender: Any, p2p_protocol: ModuleType, make_rollout_api: Any, make_cell_updater: Any
++) -> None:
++    """A lost rollout engine would otherwise hold its write thread, and every later write to that engine, forever."""
++    transport = p2p_protocol.P2PTransport(p2p_protocol.MoriTransport(write_timeout=0.05, transfer_buffer="cpu"))
++    api = make_rollout_api("cell-a", gpu_count=1)
++    assignments = assign_rollout_engine_ranks_for_data_replica(
++        data_replica_rank=0, data_replica_size=1, engine_gpu_counts=[1]
++    )
++    (remote_shard,) = transport.connect(
++        {"cell-a": make_cell_updater("cell-a", api_client=api)}, ["cell-a"], assignments, ["target"]
++    )["target"][0]
++    buffer = torch.zeros(4)
++    transport.register_memory(buffer)
++    p2p_sender.mori_engine.stuck_remote_engines.add(api.session_id(0))
++
++    (write,) = transport.write([remote_shard], {"w": buffer}, run_write=lambda shard, write: write())
++
++    with pytest.raises(
++        RuntimeError, match=r"MoRI WRITE of 1 weights .* 1 of 1 batch entries still running after 0.05s"
++    ):
++        write.result(timeout=5)
++    with pytest.raises(RuntimeError, match="unknown native completion"):
++        transport.unregister_memory(buffer)
++
++
++def test_a_reconnect_deregisters_the_engines_of_the_rollout_engines_it_replaces(
++    p2p_sender: Any, make_rollout_api: Any
++) -> None:
++    """Engines left registered for replaced rollout engines would pile up, one set per rollout engine restart."""
++    protocol = p2p_sender.make_protocol()
++    p2p_sender.connect(protocol, [make_rollout_api("cell-a", gpu_count=1)])
++
++    replaced_api = make_rollout_api("cell-a", gpu_count=1, generation=2)
++    p2p_sender.connect(protocol, [replaced_api])
++
++    assert p2p_sender.mori_engine.remote_engines == [replaced_api.session_id(0)]
++
++
++def test_a_write_still_running_at_its_timeout_keeps_its_statuses(p2p_sender: Any, p2p_protocol: ModuleType) -> None:
++    """MoRI completes a transfer's status through a raw pointer, also after the write gave up on it."""
++    mori = p2p_protocol.MoriTransport(write_timeout=0.05, transfer_buffer="cpu")
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 16)]))
++    buffer = torch.zeros(4)
++    mori.register_tensor(buffer)
++    p2p_sender.mori_engine.stuck_remote_engines.add(_ENGINE_KEY)
++
++    with pytest.raises(RuntimeError, match="still running"):
++        mori.write_shard(_shard({"a": _BLOCK_ADDRESS}), {"a": buffer})
++    gc.collect()
++
++    assert [status() is not None for status in p2p_sender.mori_engine.stuck_statuses] == [True]
++
++
++def test_gpu_transfer_buffers_refuse_expandable_segment_memory(
++    p2p_sender: Any, p2p_protocol: ModuleType, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """MoRI cannot register VMM memory; failing at construction names the fix instead of a failed registration."""
++    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
++
++    with pytest.raises(ValueError, match="--p2p-mori-transfer-buffer cpu"):
++        p2p_protocol.MoriTransport(write_timeout=5, transfer_buffer="gpu")
++    assert p2p_sender.transfer_engines_created == 0
++
++
++def test_a_gpu_transfer_buffer_is_read_only_after_its_loads_ran(
++    p2p_sender: Any, p2p_protocol: ModuleType, platform: Any, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """The loads into a GPU buffer are queued kernels; the NIC would otherwise read bytes they have yet to write."""
++    order: list[str] = []
++    monkeypatch.setattr(platform, "current_device", lambda: torch.device("cuda", 3))
++    monkeypatch.setattr(torch.accelerator, "synchronize", lambda device=None: order.append(f"synchronize {device}"))
++    batch_write = p2p_sender.mori_engine.batch_write
++    monkeypatch.setattr(
++        p2p_sender.mori_engine, "batch_write", lambda *args: order.append("batch_write") or batch_write(*args)
++    )
++    mori = p2p_protocol.MoriTransport(write_timeout=5, transfer_buffer="gpu")
++    mori.connect_peer(_info([_block(_BLOCK_ADDRESS, 16)]))
++    buffer = torch.zeros(4)
++    mori.register_tensor(buffer)
++
++    mori.write_shard(_shard({"a": _BLOCK_ADDRESS}), {"a": buffer})
++
++    assert mori.transfer_buffer_device == torch.device("cuda", 3)
++    assert order == ["synchronize cuda:3", "batch_write"]
+diff --git a/tests/fast/backends/training_utils/weight_update/protocols/test_p2p.py b/tests/fast/backends/training_utils/weight_update/protocols/test_p2p.py
+index b3cc1514dee..c2ce411bfda 100644
+--- a/tests/fast/backends/training_utils/weight_update/protocols/test_p2p.py
++++ b/tests/fast/backends/training_utils/weight_update/protocols/test_p2p.py
+@@ -572,9 +572,11 @@ def test_a_new_generation_reuses_bounded_buffers_without_inheriting_old_failures
+ 
+         hold.release.set()
+         if late_failure:
+-            native_error = (
+-                "returned -1" if p2p_sender.p2p_transport == "mooncake" else "NIXL WRITE of 1 weights is ERR"
+-            )
++            native_error = {
++                "mooncake": "returned -1",
++                "nixl": "NIXL WRITE of 1 weights is ERR",
++                "mori": r"MoRI WRITE of 1 weights to .* failed: errors",
++            }[p2p_sender.p2p_transport]
+             with pytest.raises(RuntimeError, match=native_error):
+                 old_future.result(timeout=10)
+         else:
+diff --git a/tests/fast/backends/training_utils/weight_update/test_checksum_utils.py b/tests/fast/backends/training_utils/weight_update/test_checksum_utils.py
+index 4949bc77216..0fa8469530f 100644
+--- a/tests/fast/backends/training_utils/weight_update/test_checksum_utils.py
++++ b/tests/fast/backends/training_utils/weight_update/test_checksum_utils.py
+@@ -46,9 +46,9 @@ def test_a_duplicate_name_in_the_bucket_is_rejected(self) -> None:
+         with pytest.raises(AssertionError, match="duplicate tensor names"):
+             compute_send_checksums({"w": torch.zeros(2)}, ["w", "w"])
+ 
+-    def test_a_buffer_that_is_not_on_the_cpu_is_rejected(self) -> None:
+-        """Only the registered CPU buffers are what the transfer engine reads."""
+-        with pytest.raises(AssertionError, match="registered CPU send buffers"):
++    def test_a_buffer_that_is_neither_host_nor_gpu_memory_is_rejected(self) -> None:
++        """Only registered host or GPU buffers are what the transfer engine reads."""
++        with pytest.raises(AssertionError, match="registered host or GPU send buffers"):
+             compute_send_checksums({"w": torch.zeros(2, device="meta")}, ["w"])
+ 
+ 
+diff --git a/tests/fast/utils/test_arguments.py b/tests/fast/utils/test_arguments.py
+index 09a58dcc266..e34be1670d2 100644
+--- a/tests/fast/utils/test_arguments.py
++++ b/tests/fast/utils/test_arguments.py
+@@ -3687,6 +3687,27 @@ def test_yaml_cannot_bypass_mode_validation(self, tmp_path, body, extra, error):
+             miles_validate_args(args)
+ 
+ 
++class TestP2PMoriTransferBuffer:
++    """--p2p-mori-transfer-buffer only means something to the MoRI transport; with any other it would do nothing."""
++
++    def _validate(self, extra):
++        args = get_megatron_arg_parser().parse_args(["--num-rollout", "1", *extra, *REQUIRED_ARGS])
++        _set_megatron_parallel_sizes(args)
++        miles_validate_args(args)
++        return args
++
++    @pytest.mark.parametrize("extra", [[*_P2P_ARGS, "--p2p-transport", "mooncake"], ["--p2p-transport", "mori"]])
++    def test_it_is_refused_without_a_p2p_update_over_mori(self, extra):
++        with pytest.raises(AssertionError, match="applies only with --update-weight-transfer-mode p2p"):
++            self._validate([*extra, "--p2p-mori-transfer-buffer", "cpu"])
++
++    @pytest.mark.parametrize("extra,buffer", [([], "gpu"), (["--p2p-mori-transfer-buffer", "cpu"], "cpu")])
++    def test_a_p2p_update_over_mori_takes_it_and_defaults_to_gpu(self, extra, buffer):
++        args = self._validate([*_P2P_ARGS, "--p2p-transport", "mori", *extra])
++
++        assert args.p2p_mori_transfer_buffer == buffer
++
++
+ def test_fully_async_warns_that_over_sampling_batch_size_is_ignored(caplog):
+     """Fully-async never reads --over-sampling-batch-size; passing it silently does nothing."""
+     args = _fully_async_candidate_args(fully_async=True, over_sampling_batch_size=32)

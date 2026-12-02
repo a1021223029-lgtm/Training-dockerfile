@@ -1,12 +1,13 @@
 # Validation — 2026-12-02
 
-- Simplified from 464 to 141 lines: pinned base + git clone + build-time patches + verify.
-- Removed custom model/Ray/training/GPU-smoke wrappers, package installation and optional libionic override stage.
-- PASS: embedded installer and verifier are byte-for-byte identical to the previously reviewed blocks; both parse as Python.
-- PASS: no COPY/ADD dependency on local files and no runtime patch/install scripts.
-- Earlier isolated execution of this unchanged installer against 20 original upstream inputs reproduced all 23 reviewed source outputs. Those inputs are reconstructed snapshots, not a full extraction of the base image.
-- Earlier model-wrapper tests are no longer shipped, since the wrappers were removed from this Dockerfile.
-- NOT RUN: actual Docker build, imports inside the built GPU image, GPU/RDMA traffic, model loading and 4-node training.
-- libionic is inherited from the base; the original external 2410 artifact remains unidentified and is not silently replaced.
+- 21-line Dockerfile with local patches, scripts and the original Liz import probe copied into the image.
+- PASS: all 21 vendored upstream files match their original pinned Git blobs; SHA256 and upstream paths are recorded in patches/UPSTREAM.json.
+- Packaging-file whitespace checks exclude unchanged upstream files: unified diff context lines and the helper's original trailing blank line are preserved byte-for-byte rather than rewritten.
+- PASS: all 20 packaged Python files parse; every Dockerfile COPY source exists in the declared directory build context.
+- PASS: installer logic is unchanged from the preceding version except its patch-directory expression and docstring; verifier is unchanged.
+- Earlier isolated execution of that installer against 20 original upstream input files reproduced all 23 reviewed final source hashes. This was not a Docker build against the full actual base image.
+- NOT RUN: actual Docker build, GPU imports/operations, RDMA traffic, model loading and 4-node training.
+- Source baseline caveat remains: SGLang/aiter inputs were reconstructed from upstream history near image build time; the actual build must confirm final-source compatibility.
+- Runtime libionic remains inherited from the base; no replacement or invented download source has been added.
 
-The build-time verify block was written for this packaging task. The retained `imp_test.py` under `/opt/dsv41/src/miles/dsv41/tests/` is Liz's original import probe, fetched unchanged from the pinned repository.
+The packaging installer and verify script were written for this task. Files under patches/liz/ and tests/liz/ are copied unchanged from Liz's repository.

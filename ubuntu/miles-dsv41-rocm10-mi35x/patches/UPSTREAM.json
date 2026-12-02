@@ -1,0 +1,112 @@
+{
+  "repository": "https://github.com/lizamd/AgenticRL_disagg",
+  "revision": "5044434bacc837022db9fbd452478e7833d7e74c",
+  "policy": "Listed upstream files are copied byte-for-byte. Packaging changes are in scripts/apply_patches.py.",
+  "files": [
+    {
+      "upstream_path": "miles/dsv41/patches/patch_cell.py",
+      "local_path": "patches/liz/patch_cell.py",
+      "sha256": "ce01df03230efd88414baf67c7510ea1bf3034f169729bfc38bb1bd64ab24f5f"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/patch_cell2.py",
+      "local_path": "patches/liz/patch_cell2.py",
+      "sha256": "e5956eed9f383a173c357acb4d872b3d25e02abe75721b5fe3c4bed599574dc1"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/patch_cell3.py",
+      "local_path": "patches/liz/patch_cell3.py",
+      "sha256": "77df369484549c42f6b677642a864f9abdd1d26655c85c6a13cd832fb66f4033"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/dsv41q_patch.py",
+      "local_path": "patches/liz/dsv41q_patch.py",
+      "sha256": "5adbf038707a3de0df22262cf390873dc4a27cb41367a3fa903eca96e8a31d38"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/launcher_env_patch.py",
+      "local_path": "patches/liz/launcher_env_patch.py",
+      "sha256": "d85d86560a0b5f06ebe73b92e55b751117d41b5fb356b8e13b474b5ccbaf1d9f"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/replica_path_patch.py",
+      "local_path": "patches/liz/replica_path_patch.py",
+      "sha256": "bde5734be655306311f6bdddcc8e7516cc842b7518388dba927182341b5c3353"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/engine_mx_patch.py",
+      "local_path": "patches/liz/engine_mx_patch.py",
+      "sha256": "1c89e2846c0ae6dd718c26c32794294cab7afeeffc02cd380ffb37daed50ca0d"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/a16w4_inplace_patch.py",
+      "local_path": "patches/liz/a16w4_inplace_patch.py",
+      "sha256": "2f5135be1b834930eaa612476f900cb00205153c3698fd75554e7cac1f09835b"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/replica_shape_patch.py",
+      "local_path": "patches/liz/replica_shape_patch.py",
+      "sha256": "49b217e771f42c4a94bd9d0c557991683c4950660c072a3c665a56e96e2287f5"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/a16w4_restore_patch.py",
+      "local_path": "patches/liz/a16w4_restore_patch.py",
+      "sha256": "f00ce7605a5dfe6b21bed2807ae28df0cc7288b3f10a4b21e3686895f44183d4"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/a16w4_copyrebind_patch.py",
+      "local_path": "patches/liz/a16w4_copyrebind_patch.py",
+      "sha256": "c644a0810f4aff53ba778fc171f2885a622a9e1f449329843f0d9d31b9484ca6"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/aiter_fp4_inplace_patch.py",
+      "local_path": "patches/liz/aiter_fp4_inplace_patch.py",
+      "sha256": "b6c68401198291bfb35858d5e25f36cdd17df126e01f4198db7e3086f9d7d45f"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/a16w4_restore_dtype_patch.py",
+      "local_path": "patches/liz/a16w4_restore_dtype_patch.py",
+      "sha256": "01b78bd8fb94d384d90d6bb52e90d686d9d72274fd48135277b8436559a113da"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/expert_scatter_patch.py",
+      "local_path": "patches/liz/expert_scatter_patch.py",
+      "sha256": "45b91f233de71fd6fddfeef09ac094c88515fd7c18a584189ccdf36c1f7ab799"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/quantizer_dsv41.py",
+      "local_path": "patches/liz/quantizer_dsv41.py",
+      "sha256": "2aee53172fd1e944f82650a6b9dfd6114194514bca6fd783b800926fa6fcb296"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/dsv41_quant.py",
+      "local_path": "patches/liz/dsv41_quant.py",
+      "sha256": "7ae649d9da10ba3a7b8cc7898a0599063ed71047b145ba0eceb2d5f47577e8b4"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/expert_scatter_class.py",
+      "local_path": "patches/liz/expert_scatter_class.py",
+      "sha256": "bc635ff3cc518156fdcd6515438c194539e3be36c3144df3f3da67ed3e2c1c82"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/expert_scatter_helper.txt",
+      "local_path": "patches/liz/expert_scatter_helper.txt",
+      "sha256": "9f5ddd65c95f297934fa9e7125575c2157c1a56e507435309810d047867673cd"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/upstream/miles_pr4607_mori_p2p_transport.diff",
+      "local_path": "patches/liz/upstream/miles_pr4607_mori_p2p_transport.diff",
+      "sha256": "96321789fe9a85d9dfd2f3d511695f8b65637ed03b1e128f2aea9c0096d8a9d8"
+    },
+    {
+      "upstream_path": "miles/dsv41/patches/upstream/sglang_pr47890_remote_weight_loader_mori.diff",
+      "local_path": "patches/liz/upstream/sglang_pr47890_remote_weight_loader_mori.diff",
+      "sha256": "3e7e0275a71a94ebff12b51f4eaf18fec649574e3618af7d76d07ee06d557cf7"
+    },
+    {
+      "upstream_path": "miles/dsv41/tests/imp_test.py",
+      "local_path": "tests/liz/imp_test.py",
+      "sha256": "80750838d149e484f990f0ff7bc983c8f67b59abacc3eae82c3bd7778faf5b42"
+    }
+  ]
+}

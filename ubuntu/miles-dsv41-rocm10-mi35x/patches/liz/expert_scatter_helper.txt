@@ -1,0 +1,28 @@
+    def _make_expert_gather(self, group):
+        """Targeted gather for p2p (MILES_P2P_TARGETED_GATHER=1: one engine of MILES_P2P_ENGINE_GPU_COUNTS ranks with
+        trivial expert placement over MILES_P2P_ENGINE_EP groups); the all-gather otherwise."""
+        import os
+
+        if (
+            os.environ.get("MILES_P2P_TARGETED_GATHER") == "1"
+            and self.args.update_weight_transfer_mode == "p2p"
+            and not self.placement.gather_pp
+        ):
+            from miles.backends.training_utils.weight_update.protocols.utils.data_replica import (
+                get_data_replica_rank_and_size,
+            )
+
+            if getattr(self, "_replica_info", None) is None:
+                self._replica_info = get_data_replica_rank_and_size(get_parallel_state(), self.placement)
+            replica_rank, replica_size = self._replica_info
+            counts = [int(x) for x in os.environ["MILES_P2P_ENGINE_GPU_COUNTS"].split(",")]
+            return TargetedExpertGather(
+                group=group,
+                replica_rank=replica_rank,
+                replica_size=replica_size,
+                engine_gpu_counts=counts,
+                num_experts=self.args.backend.num_experts,
+                engine_ep_size=int(os.environ["MILES_P2P_ENGINE_EP"]),
+            )
+        return ExpertGather(group=group)
+
