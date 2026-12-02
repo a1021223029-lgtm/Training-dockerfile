@@ -1,66 +1,69 @@
-# Miles / DSV4.1：Liz 补丁本地保存版
+# Miles / DeepSeek-V4.1 ROCm 镜像
 
-Dockerfile 只展示基础镜像、COPY 补丁、执行安装和 verify。Liz 的文件保存在仓库里，不再把 Python 代码塞进 Dockerfile，也不在构建时 git clone。
-
-**交付单位是整个目录**，不能再只发一个 Dockerfile。接收方 clone 此仓库或下载本目录即可。
-
-## 文件分工
-
-- `Dockerfile`：负责镜像组装，保持简短可读。
-- `patches/liz/`：Liz 原来的 20 个功能补丁/辅助文件，原样保存。
-- `patches/UPSTREAM.json`：记录来源仓库、固定 commit、每个原始文件的路径和 SHA256。
-- `scripts/apply_patches.py`：本次封装的安装入口，处理路径、补丁顺序及原脚本中的独立修改。
-- `scripts/verify.py`：本次封装的构建期检查，检查必要 Python 模块位置、23 个最终源码的 hash/语法，以及 ionic、mlx5 两套用户态 provider 的动态库加载。
-- `tests/liz/imp_test.py`：Liz 原有的 import probe，原样保存。
-
-原始文件来自 `lizamd/AgenticRL_disagg@5044434bacc837022db9fbd452478e7833d7e74c`。没有把本次封装的安装器或 verify 冒充为 Liz 的原文件。
+基于 `rocm/sgl-dev:miles-rocm10-mi35x-20261117`，在构建阶段应用 DeepSeek-V4.1 的 MORI 权重同步、量化和权重重载补丁，并检查构建结果。启动容器后无需再次打补丁。
 
 ## 构建
 
-在仓库根目录执行，最后一个参数必须是本目录作为构建上下文：
+需要 Linux amd64 Docker / BuildKit，以及基础镜像的 registry 访问能力。构建不需要 GPU、模型文件或 NFS。补丁已包含在仓库中，不需要在构建时下载源码。
 
 ```bash
+git clone --single-branch --branch chunhui/dsv41-clean-docker \
+  https://github.com/a1021223029-lgtm/Training-dockerfile.git
+cd Training-dockerfile
+
 set -o pipefail
-docker build --network host --progress=plain -t dsv41-mori:chunhui \
+docker build --network host --progress=plain -t dsv41-mori:local \
   ubuntu/miles-dsv41-rocm10-mi35x \
-  2>&1 | tee "$HOME/dsv41-build.log"
+  2>&1 | tee dsv41-build.log
 ```
 
-或者进入本目录执行 `docker build --network host -t dsv41-mori:chunhui .`。不要再用上一版的 `docker build - < Dockerfile`，那样没有 COPY 所需的上下文。这里的 `--network host` 用于绕过当前准备机缺失 docker0 的问题，不会固定镜像以后启动时的网络模式。
+最后一个目录参数是构建上下文，必须包含 `Dockerfile`、`patches/`、`scripts/` 和 `tests/liz/`。也可以进入该目录后执行 `docker build --network host -t dsv41-mori:local .`。`--network host` 仅作用于构建过程，可按构建机网络配置省略。
 
-镜像仍基于 Liz 使用的 `rocm/sgl-dev:miles-rocm10-mi35x-20261117`，固定 digest。构建只需要能拉取基础镜像，不需要模型、GPU、个人 NFS 或在构建时访问 Liz 仓库。源码/Python/GPU/RDMA 软件栈沿用基础镜像。
+## 基础镜像与补丁来源
 
-## 补丁处理
+- 基础镜像的 tag 和 digest 固定在 `Dockerfile` 中。
+- 原始补丁来自 [lizamd/AgenticRL_disagg](https://github.com/lizamd/AgenticRL_disagg/tree/5044434bacc837022db9fbd452478e7833d7e74c/miles/dsv41)，commit 为 `5044434bacc837022db9fbd452478e7833d7e74c`。
+- `patches/liz/` 保存 20 个原始补丁/辅助文件，`tests/liz/imp_test.py` 保存原始导入检查，均未修改。文件路径和 SHA256 见 [patches/UPSTREAM.json](patches/UPSTREAM.json)。
+- `scripts/apply_patches.py` 和 `scripts/verify.py` 是镜像封装新增的脚本，不属于原始补丁。
 
-应用 MORI 上游 diff、cell/offload、DSV4.1 量化、replica、FP4 原地后处理、YaRN 和 targeted gather 等原有修改。安装器的执行顺序保持上版不变，只改成本地补丁目录。
+补丁覆盖 MORI transport/weight publishing、cell/offload、DSV4.1 FP8/FP4 量化、replica 路径和布局、FP4 原地后处理、YaRN，以及 targeted expert gather。安装入口处理补丁执行顺序、镜像内路径和原 `apply_all.sh` 中的独立修改；量化 helper 安装到 Miles 包内，不依赖原来的个人 NFS 路径。
 
-原文件中的个人 NFS 路径在构建时适配到镜像内目录；量化 helper 装到 Miles 包内，quant map 路径通过 `DSV41_QUANT_MAP` 指定。SGLang field_order 保留原 apply_all.sh 的独立字段注册处理。所有软件修改都在构建时完成，启动后不再打补丁。
+Python/GPU/RDMA 软件栈沿用基础镜像，不额外升级 torch、ROCm、aiter 或 MoRI。
 
-没有新增模型准备、Ray/训练启动或 GPU 冒烟封装。运行参数和模型数据准备仍按 Liz 的原流程处理。
+## 构建期验证
 
-## verify 与运行检查
+`scripts/verify.py` 在构建时自动执行，失败会终止构建：
 
-构建时自动执行 `scripts/verify.py`。它检查源码、依赖位置和两套 RDMA provider 的库加载；不执行 GPU 运算、枚举目标网卡或发起 RDMA 传输。最终源码 hash 已在用户提供的成功构建日志中通过；若换基础镜像导致不匹配，应核对源码，不要删除检查绕过。
+- 检查必要 Python 模块能否被定位。
+- 检查 23 个补丁后源码文件的 SHA256 和 Python 语法。
+- 加载 `libibverbs`、`libionic`、`libmlx5` 及两套 verbs provider，检查镜像内动态链接。
 
-构建成功后，可以单独运行 Liz 原有的 import probe：
+这些检查不需要物理 GPU 或网卡，不执行模型推理、GPU 运算或 RDMA 传输。更换基础镜像导致源码 hash 不匹配时，需要重新核对补丁结果。
+
+## 运行检查与网卡支持
+
+构建完成后，可在 AMD GPU 主机执行原始导入检查：
 
 ```bash
-docker run --rm --device /dev/kfd --device /dev/dri \
-  dsv41-mori:chunhui python3 /opt/dsv41/tests/liz/imp_test.py
+docker run --rm --network host --device /dev/kfd --device /dev/dri \
+  dsv41-mori:local python3 /opt/dsv41/tests/liz/imp_test.py
 ```
 
-这个 probe 只做导入并打印信息，不是完整 GPU/MORI 测试。
+该脚本只做模块导入并打印信息，不是完整训练或网络验收。
 
-## 同一个镜像用于 ionic 和 mlx5
+镜像同时包含两套可加载的用户态 provider：
 
-基础镜像已同时安装两套用户态库；在已构建镜像中实测均可加载：
+- ionic：`libionic1 54.0-149.g3304be71`。
+- mlx5：`ibverbs-providers 50.0-2ubuntu0.2` 中的 mlx5 provider。
 
-- ionic：`libionic.so.1.0.54.0-149.g3304be71`，包版本 `54.0-149.g3304be71`。
-- mlx5：`libmlx5.so.1.24.50.0`，来自 `ibverbs-providers 50.0-2ubuntu0.2`。
-- 两套 verbs provider 均为镜像内的 `rdmav34` 插件，均能被动态加载。
+运行 RDMA 任务时需映射 `/dev/infiniband`，按目标机器设置 `MORI_RDMA_DEVICES`（例如 `ionic_0` 或 `mlx5_0`）及正确的 GID。设备名、宿主机内核驱动和固件由部署环境提供。
 
-不需要按网卡类型反复修改 Dockerfile或删除另一套库。运行时挂载 `/dev/infiniband`，按实际设备设置任务环境，例如 `MORI_RDMA_DEVICES=mlx5_0` 或 `MORI_RDMA_DEVICES=ionic_0`，并配置该 fabric 的正确 GID。当前封装没有写死某个厂商设备名。
+两套 provider 在镜像内共存和加载通过，不代表与所有宿主机驱动/固件兼容。ionic 实机尚未验证；原运行流程额外使用的 `libionic.so.1.1.2410` 未包含在此镜像中。目标 ionic 集群若依赖该库，需先确认来源和兼容版本，再进行适配。
 
-**双 provider 加载通过不等于所有 ionic/mlx5 宿主机都兼容。** 容器里的库仍需与宿主机驱动/固件适配。当前有 mlx5 准备机，没有 ionic 实机验证。Liz 额外替换的 `libionic.so.1.1.2410` 不在本镜像中；如果 maintainer 的集群确实依赖那份库，仍需确认准确来源，再构建适合该集群的版本。不要为了“同时支持”而无依据升级整套 RDMA 软件。
+模型、数据、quant map、Ray 和训练配置不属于镜像构建输入，由部署方准备。量化代码默认读取 `/data/dsv41/v41_quant_map.json`，可通过 `DSV41_QUANT_MAP` 覆盖；镜像不会自动生成该文件，也不会自动启动训练。
 
-用户已反馈构建、Liz import probe 和单机 8 卡计算/基础量化通过；当前新增的是双 provider 构建期加载检查。模型加载、跨节点 MORI 和 ionic 实机仍未验证。见 [VALIDATION.md](VALIDATION.md)。
+## 验证状态
+
+已完成一次镜像构建、补丁源码校验、模块导入，以及单机 8 卡 MI350X 小矩阵计算和基础 FP8/FP4 量化检查。新增的双 provider 加载检查已在该构建镜像中单独执行通过。
+
+尚未验证真实模型加载、跨节点 MORI 权重传输、ionic 实机和完整四节点训练。详细范围和证据见 [VALIDATION.md](VALIDATION.md)。
