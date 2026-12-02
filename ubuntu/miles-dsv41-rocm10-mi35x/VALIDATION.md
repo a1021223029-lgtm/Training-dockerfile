@@ -14,7 +14,7 @@
 - Windows-side validation: 7 embedded Python blocks parse; 8 Bash blocks pass syntax checks.
 - Earlier isolated installation against 20 original upstream source files reproduced all 23 reviewed final source hashes. The embedded source installer remains unchanged; this is not a build against the actual base image.
 - Model helper/payload tests from the preparation workspace: 4 passed, 1 symlink test skipped because of Windows permissions.
-- CPU-only repository tests and target-machine preparation results are recorded in the delivery message; no GPU inference/training is part of these tests.
+- CPU-only repository tests on the Linux target: 3 passed, 0 skipped (single-file/Python contract, quant-map headers, overlay symlinks/input preservation/overwrite refusal). These tests extract tools from the submitted Dockerfile and require no Docker daemon or GPU.
 - Read-only target inspection: CentOS Stream 9, Docker 28.5.0 available to the user, 8 MI350X GPUs, 4 ACTIVE mlx5 devices, base image not cached. No build, container, GPU arithmetic, MORI benchmark or training was started during inspection.
 
 ## Still unverified / missing
