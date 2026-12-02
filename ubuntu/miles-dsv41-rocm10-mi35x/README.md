@@ -30,17 +30,6 @@ docker build --network host --progress=plain -t dsv41-mori:local \
 
 Python/GPU/RDMA 软件栈沿用基础镜像，不额外升级 torch、ROCm、aiter 或 MoRI。
 
-### 为什么关闭 expandable_segments
-
-Dockerfile 将 `PYTORCH_ALLOC_CONF` 和 `PYTORCH_CUDA_ALLOC_CONF` 都设为 `expandable_segments:False`，避免 MORI 在注册 GPU 内存用于 RDMA 传输时报错。
-
-**这两行环境变量是本次封装增加的默认设置，不是从 Liz 原脚本照搬的；“不能开启”的要求来自 Liz 仓库收录的原补丁。** 依据如下，链接均固定到本次使用的 Liz commit：
-
-- [Miles 原补丁，第 299–309 行](https://github.com/lizamd/AgenticRL_disagg/blob/5044434bacc837022db9fbd452478e7833d7e74c/miles/dsv41/patches/upstream/miles_pr4607_mori_p2p_transport.diff#L299-L309)：`_assert_no_expandable_segments()` 检查内存配置；发现 `expandable_segments:True` 就抛出 `ValueError`，提示 MORI 无法注册这种 GPU 内存，需要关闭该配置，或让 trainer 使用 CPU 传输缓冲区。
-- [SGLang 原补丁，第 170–187 行](https://github.com/lizamd/AgenticRL_disagg/blob/5044434bacc837022db9fbd452478e7833d7e74c/miles/dsv41/patches/upstream/sglang_pr47890_remote_weight_loader_mori.diff#L170-L187)：`register_memory_region_mori()` 在注册模型权重前做相同检查，发现 `True` 就抛出 `RuntimeError`。
-
-因此，这里显式设为 `False`，是把原补丁的限制落实为镜像默认配置。未设置也不等于开启；本设置的目的是明确关闭。
-
 本次增加的构建步骤、代码路径和导入修改，以及验证脚本的作用，见 [PATCH_DETAILS.md](PATCH_DETAILS.md)。verify 中的“23 个文件”是检查范围，不是本次新改的文件数。
 
 ## 构建期验证

@@ -8,6 +8,17 @@
 - 把补丁和脚本复制进镜像，在构建时依次执行 `apply_patches.py` 和 `verify.py`，启动容器后不用再手动打补丁。
 - 设置 `PYTORCH_ALLOC_CONF` 和 `PYTORCH_CUDA_ALLOC_CONF` 为 `expandable_segments:False`，满足 MORI 对 GPU 内存分配方式的要求。
 
+### 为什么关闭 expandable_segments
+
+Dockerfile 将 `PYTORCH_ALLOC_CONF` 和 `PYTORCH_CUDA_ALLOC_CONF` 都设为 `expandable_segments:False`，避免 MORI 在注册 GPU 内存用于 RDMA 传输时报错。
+
+**这两行环境变量是本次封装增加的默认设置，不是从 Liz 原脚本照搬的；“不能开启”的要求来自 Liz 仓库收录的原补丁。** 依据如下，链接均固定到本次使用的 Liz commit：
+
+- [Miles 原补丁，第 299–309 行](https://github.com/lizamd/AgenticRL_disagg/blob/5044434bacc837022db9fbd452478e7833d7e74c/miles/dsv41/patches/upstream/miles_pr4607_mori_p2p_transport.diff#L299-L309)：`_assert_no_expandable_segments()` 检查内存配置；发现 `expandable_segments:True` 就抛出 `ValueError`，提示 MORI 无法注册这种 GPU 内存，需要关闭该配置，或让 trainer 使用 CPU 传输缓冲区。
+- [SGLang 原补丁，第 170–187 行](https://github.com/lizamd/AgenticRL_disagg/blob/5044434bacc837022db9fbd452478e7833d7e74c/miles/dsv41/patches/upstream/sglang_pr47890_remote_weight_loader_mori.diff#L170-L187)：`register_memory_region_mori()` 在注册模型权重前做相同检查，发现 `True` 就抛出 `RuntimeError`。
+
+因此，这里显式设为 `False`，是把原补丁的限制落实为镜像默认配置。未设置也不等于开启；本设置的目的是明确关闭。
+
 ## apply_patches.py：串起原有步骤，并修改路径
 
 这个脚本是本次新增的，具体做了以下处理：
