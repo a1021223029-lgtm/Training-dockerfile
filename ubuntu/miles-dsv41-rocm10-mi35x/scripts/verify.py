@@ -1,5 +1,6 @@
-"""GPU-free dependency and final source checks for the standalone image."""
+"""GPU-free checks of patched sources and both RDMA userspace providers."""
 import ast
+import ctypes
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -40,3 +41,16 @@ for name, expected in EXPECTED.items():
         raise RuntimeError(f'{path}: final source differs from reviewed version; expected {expected}, got {actual}')
     ast.parse(data, filename=name)
 print(f'PASS: {len(EXPECTED)} final source files; GPU validation runs separately')
+
+# Loading providers needs neither a GPU nor a physical NIC during docker build.
+# This checks image-side linkage, not compatibility with every host driver/firmware.
+rdma_libraries = [ctypes.CDLL(name) for name in ('libibverbs.so.1', 'libionic.so.1', 'libmlx5.so.1')]
+provider_dir = Path('/usr/lib/x86_64-linux-gnu/libibverbs')
+for vendor in ('ionic', 'mlx5'):
+    providers = sorted(provider_dir.glob(f'lib{vendor}-rdmav*.so'))
+    if not providers:
+        raise RuntimeError(f'Missing {vendor} libibverbs provider in {provider_dir}')
+    for provider in providers:
+        rdma_libraries.append(ctypes.CDLL(str(provider)))
+        print(f'PASS: {vendor} provider load: {provider.resolve()}')
+print('PASS: ionic and mlx5 userspace providers; NIC/host and RDMA transfer tests remain separate')

@@ -10,6 +10,7 @@ COPY scripts/ /opt/dsv41/scripts/
 COPY tests/liz/ /opt/dsv41/tests/liz/
 
 RUN python3 /opt/dsv41/scripts/apply_patches.py
+# Verify patched sources and load both ionic/mlx5 userspace providers (no NIC required).
 RUN python3 /opt/dsv41/scripts/verify.py
 
 ENV DSV41_QUANT_MAP=/data/dsv41/v41_quant_map.json \
