@@ -1,115 +1,19 @@
 # syntax=docker/dockerfile:1
-# Single-file build: no COPY/ADD and no other local files are required.
-# docker build --progress=plain -f Dockerfile -t dsv41-mori:clean .
-# Build requires Docker Hub and GitHub; models/data are mounted only at runtime.
-# All source changes and optional libionic overrides happen at build time.
-
-ARG DEFAULT_BASE=rocm/sgl-dev:miles-rocm10-mi35x-20261117@sha256:643fcb97378ab456e6a06a34e02d850dccbfdc22ef2aa72d3c8098c53aa8afb1
-ARG BASE_IMAGE=${DEFAULT_BASE}
-FROM ${BASE_IMAGE} AS rocm_base
+# Build from this single file: docker build -t dsv41-mori:clean - < Dockerfile
+ARG BASE_IMAGE=rocm/sgl-dev:miles-rocm10-mi35x-20261117@sha256:643fcb97378ab456e6a06a34e02d850dccbfdc22ef2aa72d3c8098c53aa8afb1
+FROM ${BASE_IMAGE}
 
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ENV PYTORCH_ROCM_ARCH=gfx950 \
-    PYTORCH_ALLOC_CONF=expandable_segments:False \
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
 
-
-
-# Install only missing command-line tools; keep the base's compiled Python/GPU stack.
-RUN <<'SH_DEPS'
-set -euo pipefail
-missing=()
-for item in git:git curl:curl ip:iproute2 ibv_devinfo:ibverbs-utils; do
-  command_name=${item%%:*}
-  package_name=${item#*:}
-  command -v "$command_name" >/dev/null || missing+=("$package_name")
-done
-if ((${#missing[@]})); then
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-upgrade \
-    ca-certificates "${missing[@]}"
-  rm -rf /var/lib/apt/lists/*
-fi
-SH_DEPS
-
-# Mellanox/mlx5 hosts use the base's mlx5 provider; no ionic override is needed.
-# For an ionic cluster that needs Liz's external 2410 library, provide its trusted
-# HTTPS URL (.so or .deb) and SHA256 at BUILD time. Never copy it from NFS at startup.
-ARG LIBIONIC_URL=""
-ARG LIBIONIC_SHA256=""
-RUN <<'SH_LIBIONIC'
-set -euo pipefail
-if [[ -z "$LIBIONIC_URL" && -z "$LIBIONIC_SHA256" ]]; then
-  echo 'RDMA providers inherited from base; no external libionic override requested'
-  exit 0
-fi
-: "${LIBIONIC_URL:?Provide both LIBIONIC_URL and LIBIONIC_SHA256}"
-[[ "$LIBIONIC_URL" = https://* ]]
-[[ "$LIBIONIC_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
-mkdir -p /tmp/dsv41-ionic /opt/dsv41
-curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-  "$LIBIONIC_URL" -o /tmp/dsv41-ionic/artifact
-printf '%s  %s\n' "$LIBIONIC_SHA256" /tmp/dsv41-ionic/artifact | sha256sum --check --strict
-python3 - <<'PY_LIBIONIC'
-import hashlib
-import json
-import os
-from pathlib import Path
-import shutil
-import subprocess
-
-artifact = Path('/tmp/dsv41-ionic/artifact')
-data = artifact.read_bytes()
-name = 'libionic.so.1.1.2410'
-if data.startswith(b'!<arch>\n'):
-    root = Path('/tmp/dsv41-ionic/extracted')
-    subprocess.run(['dpkg-deb', '--extract', str(artifact), str(root)], check=True)
-    candidates = [p for p in root.rglob(name) if p.is_file() and not p.is_symlink()]
-    if len(candidates) != 1:
-        raise RuntimeError(f'Expected exactly one {name} in the package, found {len(candidates)}')
-    source = candidates[0]
-else:
-    source = artifact
-header = source.read_bytes()[:20]
-if len(header) < 20 or header[:6] != b'\x7fELF\x02\x01' or int.from_bytes(header[18:20], 'little') != 62:
-    raise RuntimeError('Expected an x86_64 little-endian ELF shared library')
-lib = Path('/usr/lib/x86_64-linux-gnu')
-target = lib / name
-shutil.copyfile(source, target)
-target.chmod(0o755)
-for link, destination in ((lib/'libionic.so.1', name), (lib/'libionic.so', 'libionic.so.1'),
-                          (lib/'libibverbs/libionic-rdmav34.so', '../'+name)):
-    link.unlink(missing_ok=True)
-    link.symlink_to(destination)
-subprocess.run(['ldconfig'], check=True)
-result = subprocess.run(['ldd', '-r', str(target)], text=True, capture_output=True, check=True)
-if 'not found' in result.stdout + result.stderr or 'undefined symbol' in result.stdout + result.stderr:
-    raise RuntimeError(result.stdout + result.stderr)
-Path('/opt/dsv41/libionic-override.json').write_text(json.dumps({
-    'url': os.environ['LIBIONIC_URL'], 'artifact_sha256': os.environ['LIBIONIC_SHA256'],
-    'library_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
-    'path': str(target), 'method': 'verified build-time library override, matching original swap_ionic.sh',
-}, indent=2) + '\n')
-PY_LIBIONIC
-rm -rf /tmp/dsv41-ionic
-SH_LIBIONIC
-
-
-FROM rocm_base AS fetch_sources
-
-# Pin the uploaded changes instead of following a moving main branch.
+# Download Liz's uploaded changes at a fixed revision.
 ARG DSV41_REPO=https://github.com/lizamd/AgenticRL_disagg.git
 ARG DSV41_COMMIT=5044434bacc837022db9fbd452478e7833d7e74c
 RUN git clone --filter=blob:none --no-checkout "${DSV41_REPO}" /opt/dsv41/src \
     && git -C /opt/dsv41/src checkout --detach "${DSV41_COMMIT}" \
     && test "$(git -C /opt/dsv41/src rev-parse HEAD)" = "${DSV41_COMMIT}"
 
-
-FROM fetch_sources AS install_dsv41
-
-# Apply the uploaded MORI / FP8 / FP4 changes to the base's editable source installs.
-# Compiled ROCm, torch, MoRI and kernel packages stay at the base image versions.
+# Apply Liz's MORI, quantization, offload and weight-reload patches.
 RUN python3 - <<'PY_INSTALL'
 """Build-only installer embedded in the standalone Dockerfile."""
 import ast
@@ -182,237 +86,8 @@ processors = MILES / 'miles/backends/megatron_utils/megatron_to_hf/processors'
 shutil.copyfile(PATCHES / 'dsv41_quant.py', processors / 'dsv41_quant.py')
 PY_INSTALL
 
-
-FROM install_dsv41 AS runtime
-
-ENV SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
-    DSV41_QUANT_MAP=/data/dsv41/v41_quant_map.json \
-    HF_HOME=/data/hf-cache \
-    PYTHONUNBUFFERED=1
-
-# Portable model metadata preparation tools.
-RUN <<'SH_TOOLS'
-set -euo pipefail
-mkdir -p /opt/dsv41/tools /opt/dsv41/scripts
-cp /opt/dsv41/src/miles/dsv41/patches/dsv41_cast_bf16.py /opt/dsv41/tools/
-cat > /opt/dsv41/tools/build_quant_map.py <<'PY_QUANT_MAP'
-import argparse, json, re, struct, glob, collections
-from pathlib import Path
-p = argparse.ArgumentParser()
-p.add_argument("--source", required=True)
-p.add_argument("--output", required=True)
-a = p.parse_args()
-S = a.source
-assert glob.glob(S + "/*.safetensors"), "No safetensors shards in " + S
-hdrs = {}
-for f in sorted(glob.glob(S + "/*.safetensors")):
-    with open(f, "rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        h = json.loads(fh.read(n))
-    h.pop("__metadata__", None)
-    hdrs.update(h)
-fp8, fp4, other = {}, 0, collections.Counter()
-EXP = re.compile(r"^layers\.\d+\.ffn\.experts\.\d+\.w[123]$")
-for name, m in hdrs.items():
-    if not name.endswith(".weight") or name.startswith(("mtp.", "vision.", "aligner.", "image_")):
-        continue
-    base = name[:-7]
-    sc = hdrs.get(base + ".scale")
-    if sc is None:
-        other[m["dtype"]] += 1
-        continue
-    if m["dtype"] == "I8":
-        assert EXP.match(base), base
-        fp4 += 1
-    elif m["dtype"] == "F8_E4M3":
-        if base.endswith(".engram.embed"):
-            continue                    # engram tables stay fp8 as stored, never re-quantized
-        bo, bi = m["shape"][0] // sc["shape"][0], m["shape"][1] // sc["shape"][1]
-        fp8[base] = [bo, bi]
-    else:
-        other["scaled_" + m["dtype"]] += 1
-assert fp8 and fp4, "Checkpoint must contain FP8 dense and FP4 expert tensors"
-Path(a.output).parent.mkdir(parents=True, exist_ok=True)
-json.dump({"fp8": fp8, "n_fp4_experts": fp4}, open(a.output, "w"), indent=2)
-print("MAP fp8_bases", len(fp8), "fp4_expert_tensors", fp4, "blocks", dict(collections.Counter(tuple(v) for v in fp8.values())), "unscaled", dict(other))
-print("MAP sample fp8", list(fp8.items())[:4])
-PY_QUANT_MAP
-cat > /opt/dsv41/tools/overlay_cfg.py <<'PY_OVERLAY'
-"""Create an engine overlay without modifying either input checkpoint."""
-import argparse
-import json
-from pathlib import Path
-
-p = argparse.ArgumentParser()
-p.add_argument("--original", required=True, type=Path)
-p.add_argument("--bf16", required=True, type=Path)
-p.add_argument("--output", required=True, type=Path)
-a = p.parse_args()
-original, bf16, output = (x.resolve() for x in (a.original, a.bf16, a.output))
-if output == original or output == bf16:
-    p.error("output must differ from both input checkpoints")
-o = json.loads((original / "config.json").read_text())
-b = json.loads((bf16 / "config.json").read_text())
-b["quantization_config"] = o["quantization_config"]
-assert list(original.glob("*.safetensors")), "original checkpoint has no shards"
-output.mkdir(parents=True, exist_ok=True)
-config = output / "config.json"
-if config.exists() or config.is_symlink():
-    raise FileExistsError(f"{config}: use a new output directory; refusing to overwrite config")
-for source in original.iterdir():
-    if source.name == "config.json" or not source.is_file():
-        continue
-    target = output / source.name
-    if target.is_symlink() and target.resolve() == source.resolve():
-        continue
-    if target.exists() or target.is_symlink():
-        raise FileExistsError(target)
-    target.symlink_to(source)
-config.write_text(json.dumps(b, indent=2) + "\n")
-print("Engine overlay:", output)
-PY_OVERLAY
-SH_TOOLS
-
-# Container-side startup, model preparation and training helpers.
-RUN <<'SH_SCRIPTS'
-set -euo pipefail
-cat > /opt/dsv41/scripts/prepare_models.sh <<'SCRIPT_PREPARE_MODELS_SH'
-#!/usr/bin/env bash
-set -euo pipefail
-# Run once; all nodes must see the same files at the same /data paths.
-python3 /opt/dsv41/tools/build_quant_map.py \
-  --source /data/original --output /data/dsv41/v41_quant_map.json
-python3 /opt/dsv41/tools/overlay_cfg.py \
-  --original /data/original --bf16 /data/bf16 --output /data/native-textonly
-SCRIPT_PREPARE_MODELS_SH
-cat > /opt/dsv41/scripts/start_ray.sh <<'SCRIPT_START_RAY_SH'
-#!/usr/bin/env bash
-# Inside each container: ROLE=head|worker NET_IF=ens3 HEAD_IP=x bash start_ray.sh
-set -euo pipefail
-: "${ROLE:?Set ROLE=head or worker}"
-: "${NET_IF:?Set NET_IF to the TCP interface shared by the nodes}"
-case "$ROLE" in head|worker) ;; *) echo 'Invalid ROLE' >&2; exit 1;; esac
-ip_addr=$(ip -o -4 addr show "$NET_IF" | awk '{split($4,a,"/"); print a[1]; exit}')
-test -n "$ip_addr"
-# Trainer RCCL uses TCP; MORI uses verbs independently. Remove conflicting inherited settings.
-unset NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_DMABUF_ENABLE
-export NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME="$NET_IF" GLOO_SOCKET_IFNAME="$NET_IF"
-export SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
-: "${MORI_RDMA_DEVICES:?Set actual RDMA device(s), e.g. mlx5_0 or ionic_0}"
-: "${MORI_IB_GID_INDEX:?Set the GID index verified for this fabric}"
-export MORI_RDMA_DEVICES MORI_IB_GID_INDEX
-ulimit -n 1048576
-if [[ "$ROLE" = head ]]; then
-  ray start --head --node-ip-address "$ip_addr" --port 6379 --dashboard-port 8277 --num-gpus 8 --disable-usage-stats
-else
-  : "${HEAD_IP:?Set HEAD_IP to the head node TCP address}"
-  ray start --address "$HEAD_IP:6379" --node-ip-address "$ip_addr" --num-gpus 8 --disable-usage-stats
-fi
-SCRIPT_START_RAY_SH
-cat > /opt/dsv41/scripts/train.sh <<'SCRIPT_TRAIN_SH'
-#!/usr/bin/env bash
-# Inside the head container, after Ray reports 32 GPUs.
-set -euo pipefail
-: "${HEAD_IP:?Set HEAD_IP to the head node TCP address}"
-: "${NET_IF:?Set NET_IF to the trainer TCP interface}"
-# The original MI355X run uses --hardware H200; verify the base launcher's preset semantics.
-: "${HARDWARE_PRESET:?Set HARDWARE_PRESET after checking run_deepseek_v4_1.py; original script used H200}"
-: "${MORI_RDMA_DEVICES:?Set actual RDMA device(s), e.g. mlx5_0 or ionic_0}"
-: "${MORI_IB_GID_INDEX:?Set the GID index verified for this fabric}"
-test -f /data/bf16/config.json
-test -f /data/native-textonly/config.json
-test -f /data/dsv41/v41_quant_map.json
-test -f /data/datasets/gsm8k/train.parquet
-mkdir -p /work/offload /work/models /work/save
-unset NCCL_IB_HCA NCCL_IB_GID_INDEX NCCL_DMABUF_ENABLE
-export NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME="$NET_IF" GLOO_SOCKET_IFNAME="$NET_IF"
-export MILES_SCRIPT_EXTERNAL_RAY=1 RAY_ADDRESS="$HEAD_IP:6379"
-export HF_HOME=/data/hf-cache PYTHONUNBUFFERED=1 SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python
-export DSV41_QUANT_MAP=/data/dsv41/v41_quant_map.json
-rdma=$MORI_RDMA_DEVICES
-gid=$MORI_IB_GID_INDEX
-python3 - <<'PY_RAY_CHECK'
-import os
-import ray
-ray.init(address=os.environ['RAY_ADDRESS'])
-count = ray.cluster_resources().get('GPU', 0)
-if count < 32:
-    raise RuntimeError(f'This original 3+1 launch requires 32 Ray GPUs; found {count}')
-ray.shutdown()
-PY_RAY_CHECK
-cat > /work/sglang_fp8.yaml <<'YAML'
-sglang:
-  - name: actor
-    model_path: /data/native-textonly
-    update_weights: true
-    num_gpus_per_engine: 8
-    server_groups:
-      - worker_type: regular
-        num_gpus: 8
-        num_gpus_per_engine: 8
-        overrides:
-          fp8_gemm_runner_backend: triton
-YAML
-cd /root/miles
-# Keep the original executable launch flags, including pp-size=1; README topology differs.
-exec python3 scripts/run_deepseek_v4_1.py train --model-name DeepSeek-V4.1 \
-  --hf-checkpoint /data/bf16 --model-dir /work/models --data-dir /data/datasets --save-dir /work/save \
-  --num-nodes 4 --rollout-num-nodes 1 --num-gpus-per-node 8 --hardware "$HARDWARE_PRESET" --task gsm8k --mode debug_minimal \
-  --num-rollout 3 --rollout-batch-size 12 --n-samples-per-prompt 8 --rollout-max-response-len 512 --max-tokens-per-gpu 2048 \
-  --load-from-hf --disk-offload --offload-disk-dir /work/offload \
-  --rollout-gpus-per-engine 8 --sglang-mem-fraction-static 0.8 \
-  --pp-size 1 --recompute full --no-check-weight-update \
-  --extra-env-vars "NCCL_SOCKET_IFNAME=$NET_IF GLOO_SOCKET_IFNAME=$NET_IF NCCL_IB_DISABLE=1 MILES_DSV41_QUANT=1 DSV41_QUANT_MAP=$DSV41_QUANT_MAP MILES_P2P_REPLICA_MODEL_PATH=/data/native-textonly MORI_RDMA_DEVICES=$rdma MORI_IB_GID_INDEX=$gid SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python MILES_P2P_TARGETED_GATHER=1 MILES_P2P_ENGINE_GPU_COUNTS=8 MILES_P2P_ENGINE_EP=8" \
-  --extra-args "--stream-optimizer-state-moment-dtype bf16 --update-weight-transfer-mode p2p --p2p-transport mori --sglang-remote-instance-weight-loader-start-seed-via-mori --update-weight-buffer-size 4294967296 --sglang-config /work/sglang_fp8.yaml --sglang-watchdog-timeout 1800 --update-weight-engine-request-timeout 3600" "$@"
-SCRIPT_TRAIN_SH
-cat > /opt/dsv41/scripts/smoke_test.sh <<'SCRIPT_SMOKE_TEST_SH'
-#!/usr/bin/env bash
-# Packaging smoke test authored for this Dockerfile; not a full Liz training test.
-set -euo pipefail
-python3 /opt/dsv41/scripts/check_install.py
-python3 /opt/dsv41/src/miles/dsv41/tests/imp_test.py
-python3 - <<'PY'
-import os
-import torch
-import ray
-import safetensors
-import aiter
-import sglang
-import miles
-from mori.io import BackendType, IOEngine, IOEngineConfig, RdmaBackendConfig, EngineDesc, MemoryDesc, MemoryLocationType
-from miles.backends.megatron_utils.megatron_to_hf.processors import quantizer_dsv41
-from miles.backends.training_utils.weight_update.protocols.transports.mori import MoriTransport
-import sglang.srt.model_executor.model_runner_components.weight_updater
-import sglang.srt.server_args
-assert torch.version.hip, 'A ROCm PyTorch build is required'
-for name in ('float8_e4m3fn', 'float8_e8m0fnu', 'float4_e2m1fn_x2'):
-    assert hasattr(torch, name), f'Missing torch dtype: {name}'
-assert torch.cuda.is_available(), 'ROCm GPU unavailable'
-count = torch.cuda.device_count()
-expected = int(os.environ.get('EXPECTED_GPU_COUNT', '8'))
-assert count == expected, f'Expected {expected} visible GPUs, found {count}'
-for index in range(count):
-    value = torch.arange(16, dtype=torch.float32, device=f'cuda:{index}').sum().item()
-    assert value == 120.0, (index, value)
-    print(f'GPU {index}: {torch.cuda.get_device_name(index)}; arithmetic PASS')
-print('ROCm:', torch.version.hip, '| GPUs:', count)
-PY
-if [[ "${CHECK_RDMA:-1}" = 0 ]]; then
-  echo 'PASS: GPU smoke only; RDMA explicitly skipped'
-  exit 0
-fi
-: "${MORI_RDMA_DEVICES:?Set actual RDMA device(s), e.g. mlx5_0 or ionic_0}"
-command -v ibv_devinfo >/dev/null
-IFS=',' read -r -a devices <<< "$MORI_RDMA_DEVICES"
-for device in "${devices[@]}"; do
-  device=${device//[[:space:]]/}
-  [[ "$device" =~ ^[[:alnum:]_.:-]+$ ]]
-  ibv_devinfo -d "$device"
-  grep -q 'ACTIVE' /sys/class/infiniband/"$device"/ports/*/state
-done
-echo 'PASS: GPU smoke and active RDMA device query; no multi-node writes or model loading tested'
-SCRIPT_SMOKE_TEST_SH
-cat > /opt/dsv41/scripts/check_install.py <<'PY_CHECK'
+# Verify patched sources without requiring a GPU during docker build.
+RUN python3 - <<'PY_VERIFY'
 """GPU-free dependency and final source checks for the standalone image."""
 import ast
 import hashlib
@@ -455,9 +130,11 @@ for name, expected in EXPECTED.items():
         raise RuntimeError(f'{path}: final source differs from reviewed version; expected {expected}, got {actual}')
     ast.parse(data, filename=name)
 print(f'PASS: {len(EXPECTED)} final source files; GPU validation runs separately')
-PY_CHECK
-python3 /opt/dsv41/scripts/check_install.py
-SH_SCRIPTS
+PY_VERIFY
+
+ENV DSV41_QUANT_MAP=/data/dsv41/v41_quant_map.json \
+    PYTORCH_ALLOC_CONF=expandable_segments:False \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False
 
 WORKDIR /root/miles
 ENTRYPOINT []
