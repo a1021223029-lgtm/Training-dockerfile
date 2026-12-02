@@ -51,14 +51,11 @@ docker run --rm --network host --device /dev/kfd --device /dev/dri \
 
 该脚本只做模块导入并打印信息，不是完整训练或网络验收。
 
-镜像同时包含两套可加载的用户态 provider：
+网卡部分请 maintainer 在目标环境完成：
 
-- ionic：`libionic1 54.0-149.g3304be71`。
-- mlx5：`ibverbs-providers 50.0-2ubuntu0.2` 中的 mlx5 provider。
-
-运行 RDMA 任务时需映射 `/dev/infiniband`，按目标机器设置 `MORI_RDMA_DEVICES`（例如 `ionic_0` 或 `mlx5_0`）及正确的 GID。设备名、宿主机内核驱动和固件由部署环境提供。
-
-两套 provider 在镜像内共存和加载通过，不代表与所有宿主机驱动/固件兼容。ionic 实机尚未验证；原运行流程额外使用的 `libionic.so.1.1.2410` 未包含在此镜像中。目标 ionic 集群若依赖该库，需先确认来源和兼容版本，再进行适配。
+- 映射 `/dev/infiniband`，设置实际的 `MORI_RDMA_DEVICES` 和 GID。
+- 检查网卡端口为 ACTIVE，并验证跨节点 MORI 权重传输。
+- 如果使用 ionic 网卡，确认镜像内 `libionic` 与宿主机兼容；如需替换，提供已验证的软件包来源和版本。
 
 模型、数据、quant map、Ray 和训练配置不属于镜像构建输入，由部署方准备。量化代码默认读取 `/data/dsv41/v41_quant_map.json`，可通过 `DSV41_QUANT_MAP` 覆盖；镜像不会自动生成该文件，也不会自动启动训练。
 
