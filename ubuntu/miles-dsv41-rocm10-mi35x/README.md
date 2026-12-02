@@ -30,6 +30,8 @@ docker build --network host --progress=plain -t dsv41-mori:local \
 
 Python/GPU/RDMA 软件栈沿用基础镜像，不额外升级 torch、ROCm、aiter 或 MoRI。
 
+逐文件修改及封装适配说明见 [PATCH_DETAILS.md](PATCH_DETAILS.md)。
+
 ## 构建期验证
 
 `scripts/verify.py` 在构建时自动执行，失败会终止构建：
